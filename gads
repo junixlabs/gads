@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# gads — Google Ads + GA4 + Merchant Center helper (curl-first), sibling of gsconsole.
+# Auth: service account key (GADS_KEY file, ~/.config/gads/sa.json, or macOS Keychain "gads-sa") -> JWT -> access token.
+#   The SA email must be added as a user (Standard access) in the Google Ads account.
+#   API access level (Test/Basic) is granted to the SA's Google Cloud project (developer tokens sunset 09/2026).
+# Writes are dry-run (validateOnly) unless --confirm is given. Requires: curl, jq, openssl, security.
+set -euo pipefail
+
+SCOPES="https://www.googleapis.com/auth/adwords"
+VER="${GADS_API_VERSION:-v25}"            # verify the current version at developers.google.com/google-ads/api
+API="https://googleads.googleapis.com/$VER"
+LOGIN_CID="${GADS_LOGIN_CID:-}"           # manager (MCC) id when calling a client account through it, digits only
+
+_key() {
+  if [ -n "${GADS_KEY:-}" ]; then cat "$GADS_KEY"
+  elif [ -f "$HOME/.config/gads/sa.json" ]; then cat "$HOME/.config/gads/sa.json"   # Linux (xeon1): chmod 600
+  else security find-generic-password -s gads-sa -w 2>/dev/null \
+    || { echo "gads: no key. Store it: security add-generic-password -s gads-sa -a \"\$USER\" -w \"\$(cat sa.json)\"" >&2; exit 1; }
+  fi
+}
+KEYJSON=""
+_need_key() { [ -n "$KEYJSON" ] || KEYJSON="$(_key)"; }
+_b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+_cid() { echo "${1//-/}"; }
+
+_token() {
+  _need_key
+  local scope="${1:-$SCOPES}"
+  local iss iat exp header claims sig
+  iss=$(jq -r .client_email <<<"$KEYJSON"); iat=$(date +%s); exp=$((iat + 3600))
+  header=$(printf '{"alg":"RS256","typ":"JWT"}' | _b64url)
+  claims=$(printf '{"iss":"%s","scope":"%s","aud":"https://oauth2.googleapis.com/token","iat":%s,"exp":%s}' "$iss" "$scope" "$iat" "$exp" | _b64url)
+  sig=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign <(jq -r .private_key <<<"$KEYJSON") -binary | _b64url)
+  curl -s -X POST https://oauth2.googleapis.com/token -d grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer \
+    --data-urlencode "assertion=$header.$claims.$sig" | jq -r .access_token
+}
+
+_req() {
+  local m="$1" url="$2" body="${3:-}" h=()
+  case "$url" in
+    *analyticsdata*|*analyticsadmin*) _gq "$m" "$url" "$body" "https://www.googleapis.com/auth/analytics.readonly"; return ;;
+    *merchantapi*) _gq "$m" "$url" "$body" "https://www.googleapis.com/auth/content"; return ;;
+  esac
+  h+=(-H "Authorization: Bearer $(_token)" -H "Content-Type: application/json")
+  [ -n "${GADS_DEV_TOKEN:-}" ] && h+=(-H "developer-token: $GADS_DEV_TOKEN")
+  [ -n "$LOGIN_CID" ] && h+=(-H "login-customer-id: $(_cid "$LOGIN_CID")")
+  if [ -n "$body" ]; then curl -s -X "$m" "$url" "${h[@]}" -d "$body"; else curl -s -X "$m" "$url" "${h[@]}"; fi
+}
+
+# generic Google API call with a given scope (no Ads headers)
+_gq() {
+  local m="$1" url="$2" body="${3:-}" scope="$4" tok; tok=$(_token "$scope")
+  if [ -n "$body" ]; then curl -s -X "$m" "$url" -H "Authorization: Bearer $tok" -H "Content-Type: application/json" -d "$body"
+  else curl -s -X "$m" "$url" -H "Authorization: Bearer $tok"; fi
+}
+GA4="https://analyticsdata.googleapis.com/v1beta"; GA4A="https://analyticsadmin.googleapis.com/v1beta"; MC="https://merchantapi.googleapis.com"
+
+# gaql <CID> "<GAQL>"  -> flat rows (search, auto-paginates)
+_gaql() {
+  local cid; cid=$(_cid "$1"); local q="$2" tok="" out
+  while :; do
+    out=$(_req POST "$API/customers/$cid/googleAds:search" "$(jq -cn --arg q "$q" --arg t "$tok" '{query:$q} + (if $t=="" then {} else {pageToken:$t} end)')")
+    if jq -e .error >/dev/null <<<"$out"; then echo "$out" >&2; exit 1; fi
+    jq -c '.results[]?' <<<"$out"
+    tok=$(jq -r '.nextPageToken // ""' <<<"$out"); [ -z "$tok" ] && break
+  done
+}
+
+_range() { if [ -n "${1:-}" ] && [ -n "${2:-}" ]; then echo "segments.date BETWEEN '$1' AND '$2'"; else echo "segments.date DURING LAST_30_DAYS"; fi; }
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  whoami)   _need_key; jq -r .client_email <<<"$KEYJSON" ;;
+  token)    _token ;;
+  accounts) _req GET "$API/customers:listAccessibleCustomers" ;;
+  account)  _gaql "$1" "SELECT customer.id, customer.descriptive_name, customer.currency_code, customer.time_zone, customer.manager, customer.test_account FROM customer" ;;
+  gaql)     _gaql "$1" "$2" ;;
+
+  # report <CID> <campaigns|keywords|terms|products|daily> [START END]
+  report)
+    cid="$1"; kind="$2"; r=$(_range "${3:-}" "${4:-}")
+    m="metrics.impressions, metrics.clicks, metrics.cost_micros, metrics.conversions, metrics.conversions_value"
+    case "$kind" in
+      campaigns) q="SELECT campaign.id, campaign.name, campaign.status, campaign.advertising_channel_type, campaign_budget.amount_micros, $m FROM campaign WHERE $r ORDER BY metrics.cost_micros DESC" ;;
+      keywords)  q="SELECT campaign.name, ad_group.name, ad_group_criterion.keyword.text, ad_group_criterion.keyword.match_type, $m FROM keyword_view WHERE $r ORDER BY metrics.cost_micros DESC" ;;
+      terms)     q="SELECT campaign.name, search_term_view.search_term, $m FROM search_term_view WHERE $r ORDER BY metrics.impressions DESC LIMIT 500" ;;
+      products)  q="SELECT campaign.name, segments.product_item_id, segments.product_title, $m FROM shopping_performance_view WHERE $r ORDER BY metrics.cost_micros DESC LIMIT 500" ;;
+      daily)     q="SELECT segments.date, $m FROM customer WHERE $r ORDER BY segments.date" ;;
+      *) echo "gads: report kind must be campaigns|keywords|terms|products|daily" >&2; exit 1 ;;
+    esac
+    _gaql "$cid" "$q" ;;
+
+  # mutate <CID> <JSON body of googleAds:mutate (mutateOperations)> [--confirm]
+  mutate)
+    cid=$(_cid "$1"); body="$2"; confirm="${3:-}"
+    vo=true; [ "$confirm" = "--confirm" ] && vo=false
+    [ "$vo" = true ] && echo "gads: DRY RUN (validateOnly). Add --confirm to apply — this can spend money." >&2
+    _req POST "$API/customers/$cid/googleAds:mutate" "$(jq -c --argjson v "$vo" '. + {validateOnly:$v}' <<<"$body")" ;;
+
+  # --- GA4 (Data API, read-only) ---
+  ga4-props)  _req GET "$GA4A/accountSummaries" ;;
+  # ga4 <PROPERTY_ID> <START> <END> <dims,comma> <metrics,comma> [LIMIT=100]   dates: YYYY-MM-DD or 30daysAgo/today
+  ga4)
+    body=$(jq -cn --arg s "$2" --arg e "$3" --arg d "$4" --arg m "$5" --argjson l "${6:-100}" \
+      '{dateRanges:[{startDate:$s,endDate:$e}],dimensions:($d|split(",")|map(select(.!="")|{name:.})),metrics:($m|split(",")|map({name:.})),limit:$l}')
+    _req POST "$GA4/properties/$1:runReport" "$body" ;;
+
+  # --- Merchant Center (Merchant API, scope content) ---
+  gmc-accounts) _req GET "$MC/accounts/v1/accounts" ;;
+  gmc-products) _req GET "$MC/products/v1/accounts/$1/products?pageSize=${2:-250}" ;;
+  # gmc-issues <MERCHANT_ID>  -> products with their status/issues (Reports API)
+  gmc-issues)
+    _req POST "$MC/reports/v1/accounts/$1/reports:search" \
+      '{"query":"SELECT id, offer_id, title, aggregated_reporting_context_status, item_issues FROM product_view WHERE aggregated_reporting_context_status != \u0027ELIGIBLE\u0027 LIMIT 1000"}' ;;
+
+  # api <METHOD> <PATH|URL> [BODY]  (path relative to /$VER/; full URLs to GA4/Merchant APIs get the right scope)
+  api)
+    case "$2" in http*) url="$2" ;; /*) url="https://googleads.googleapis.com$2" ;; *) url="$API/$2" ;; esac
+    _req "$1" "$url" "${3:-}" ;;
+
+  *) cat <<USAGE
+gads — Google Ads API via a service account (curl-first). Key in Keychain "gads-sa" (or GADS_KEY=file).
+CID = customer id, with or without dashes. Money fields are micros (1 VND = 1,000,000 micros).
+
+  gads whoami | token | accounts
+  gads account <CID>
+  gads report <CID> campaigns|keywords|terms|products|daily [YYYY-MM-DD YYYY-MM-DD]   (default last 30 days)
+  gads gaql <CID> "<GAQL query>"
+  gads mutate <CID> '<{"mutateOperations":[...]}>' [--confirm]      dry run unless --confirm
+  gads api <METHOD> <PATH|URL> [BODY]
+  gads ga4-props | ga4 <PROPERTY_ID> <START> <END> <dims> <metrics> [LIMIT]
+  gads gmc-accounts | gmc-products <MERCHANT_ID> | gmc-issues <MERCHANT_ID>
+
+Env: GADS_API_VERSION (default $VER), GADS_LOGIN_CID (manager id), GADS_DEV_TOKEN (only if Google still asks), GADS_KEY.
+USAGE
+  ;;
+esac
